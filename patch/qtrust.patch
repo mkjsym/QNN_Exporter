@@ -1,0 +1,229 @@
+diff --git a/examples/qualcomm/oss_scripts/llama/model/apply_rope.py b/examples/qualcomm/oss_scripts/llama/model/apply_rope.py
+index 9ad23eb5c4..b3efb196a2 100644
+--- a/examples/qualcomm/oss_scripts/llama/model/apply_rope.py
++++ b/examples/qualcomm/oss_scripts/llama/model/apply_rope.py
+@@ -3,6 +3,7 @@
+ #
+ # This source code is licensed under the BSD-style license found in the
+ # LICENSE file in the root directory of this source tree.
++import os
+ from typing import Callable, Dict
+ 
+ import torch
+@@ -45,6 +46,11 @@ def apply_rotary_emb_single(x, freqs_cos, freqs_sin):
+     if x.dim() == 4:
+         freqs_cos = freqs_cos[None, None, :, :]
+         freqs_sin = freqs_sin[None, None, :, :]
++        if os.environ.get("QTRUST_Q_OUT") == "1":
++            # The query outputs keep a multi-head RoPE product in the graph, and HTP lowers the
++            # [1, 1, s, d/2] x [1, h, s, d/2] broadcast wrongly: write the head axis out.
++            freqs_cos = freqs_cos.expand(x_r.shape)
++            freqs_sin = freqs_sin.expand(x_r.shape)
+     x_out_r = x_r * freqs_cos - x_i * freqs_sin
+     x_out_i = x_r * freqs_sin + x_i * freqs_cos
+ 
+diff --git a/examples/qualcomm/oss_scripts/llama/model/static_llama.py b/examples/qualcomm/oss_scripts/llama/model/static_llama.py
+index 0ec42ebeeb..bc266daa9a 100755
+--- a/examples/qualcomm/oss_scripts/llama/model/static_llama.py
++++ b/examples/qualcomm/oss_scripts/llama/model/static_llama.py
+@@ -8,6 +8,7 @@
+ # pyre-ignore-all-errors
+ 
+ import math
++import os
+ from typing import List, Optional, Tuple
+ 
+ import scipy
+@@ -281,6 +282,8 @@ class LlamaAttention(nn.Module):
+         self.use_kv_cache = config.use_kv_cache
+         self.output_new_cache_only = output_new_cache_only
+         self.enable_masked_softmax = getattr(config, "enable_masked_softmax", False)
++        # QTRUST_Q_OUT: the post-RoPE queries [bsz, n_heads, seq, head_dim] leave the graph as well
++        self.qtrust_q_out = getattr(config, "qtrust_q_out", False)
+         self.use_qk_norm = config.use_qk_norm
+         self.qk_norm_before_rope = config.qk_norm_before_rope
+         # If None, assume each layer uses rope
+@@ -449,6 +452,10 @@ class LlamaAttention(nn.Module):
+         y = y.transpose(1, 3)
+         y = y.reshape(bsz, seq_len, -1)
+ 
++        if self.qtrust_q_out:
++            new_k, new_v = ([k], [v]) if self.output_new_cache_only else ([kh], [vh])
++            return y, new_k, new_v, [q]
++
+         if self.output_new_cache_only:
+             return y, [k], [v]
+ 
+@@ -609,7 +616,7 @@ class LlamaDecoderLayer(nn.Module):
+     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+ 
+         hidden_states = self.attention_norm(x)
+-        h, k_cache, v_cache = self.attention(
++        h, k_cache, v_cache, *queries = self.attention(
+             hidden_states=hidden_states,
+             freqs_cos=freqs_cos,
+             freqs_sin=freqs_sin,
+@@ -634,7 +641,7 @@ class LlamaDecoderLayer(nn.Module):
+             else h + out
+         )
+ 
+-        return output, k_cache, v_cache
++        return (output, k_cache, v_cache, *queries)
+ 
+ 
+ class LlamaModel(nn.Module):
+@@ -677,10 +684,13 @@ class LlamaModel(nn.Module):
+         self.output = nn.Linear(config.dim, config.vocab_size, bias=config.output_bias)
+ 
+         self.tok_embeddings = nn.Embedding(config.vocab_size, config.dim)
++        # QNN_ROPE_LEN=<positions>: rows of the rotary table. A graph whose context is shorter than the sequence
++        # (DECODE_CONTEXT_LEN) still gathers true positions, so the table must not shrink with its KV cache.
++        rope_len = max(config.max_context_len, int(os.environ.get("QNN_ROPE_LEN", "0")))
+         if config.use_hf_rope:
+             freqs_cos, freqs_sin = hf_precompute_freqs_cis(
+                 config.head_dim,
+-                config.max_context_len,
++                rope_len,
+                 config.rope_freq_base,
+                 config.partial_rotary_factor,
+             )
+@@ -689,7 +699,7 @@ class LlamaModel(nn.Module):
+         else:
+             freqs_cos, freqs_sin = precompute_freqs_cis(
+                 config.head_dim,
+-                config.max_context_len,
++                rope_len,
+                 config.rope_freq_base,
+                 config.use_scaled_rope,
+                 config.rope_scale_factor,
+@@ -722,6 +732,7 @@ class LlamaModel(nn.Module):
+     ) -> Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor]]:
+         output_k_cache = []
+         output_v_cache = []
++        output_queries = []
+         # following tensors should be invariant across batches
+         freqs_cos = (
+             self.freqs_cos[input_pos][0] if self.use_kv_cache else self.freqs_cos
+@@ -741,7 +752,7 @@ class LlamaModel(nn.Module):
+                 k_caches = args[offset_k]
+                 v_caches = args[offset_v]
+ 
+-            hidden_states, k, v = decoder_layer(
++            hidden_states, k, v, *queries = decoder_layer(
+                 hidden_states,
+                 freqs_cos=freqs_cos,
+                 freqs_sin=freqs_sin,
+@@ -751,6 +762,8 @@ class LlamaModel(nn.Module):
+             )
+             output_k_cache.extend(k)
+             output_v_cache.extend(v)
++            for q in queries:
++                output_queries.extend(q)
+ 
+         hidden_states = self.norm(hidden_states)
+         logits = self.output(hidden_states)
+@@ -759,6 +772,8 @@ class LlamaModel(nn.Module):
+             logits = logits / self.logits_scaling
+ 
+         if self.output_cache:
++            if output_queries:
++                return logits, output_k_cache, output_v_cache, output_queries
+             return logits, output_k_cache, output_v_cache
+         return logits
+ 
+diff --git a/examples/qualcomm/oss_scripts/llama/wrappers/base_component.py b/examples/qualcomm/oss_scripts/llama/wrappers/base_component.py
+index cf5ebe9521..2ec4d2678a 100644
+--- a/examples/qualcomm/oss_scripts/llama/wrappers/base_component.py
++++ b/examples/qualcomm/oss_scripts/llama/wrappers/base_component.py
+@@ -91,6 +91,8 @@ def process_model_args(
+         config: LLMModelConfig object to be used.
+         mode: Mode of operation (PREFILL, DECODE, or CALIBRATE).
+     """
++    import os  # local: the Qwen3-VL extension patch edits this file's import block
++
+     if mode == Mode.DECODE:
+         ar_len = (
+             # To get better performance, we round up to the nearest power of 2.
+@@ -98,7 +100,8 @@ def process_model_args(
+                 (control_args.window + control_args.gcap) * (control_args.ngram - 1)
+             )
+             if control_args.model_mode == "lookahead"
+-            else 1
++            # DECODE_AR_LEN=<rows>: kv_forward takes that many rows per call (a speculative verify graph)
++            else int(os.environ.get("DECODE_AR_LEN", "1"))
+         )
+     elif mode == Mode.PREFILL:
+         ar_len = control_args.prefill_ar_len
+@@ -115,12 +118,33 @@ def process_model_args(
+     model_args.max_batch_size = control_args.batch_size if mode == Mode.CALIBRATE else 1
+     model_args.max_seq_len = control_args.max_seq_len
+     model_args.max_context_len = control_args.max_context_len
++    # DECODE_CONTEXT_LEN=<n>: kv_forward addresses an n-wide context (n - ar_len KV slots) of its own while the
++    # prompt graph keeps --max_context_len. Q-Trust prunes the prompt's cache and verifies on this short graph.
++    decode_ctx = os.environ.get("DECODE_CONTEXT_LEN")
++    if decode_ctx and not getattr(config, "n_inject", None):
++        # positions keep counting from the prompt, so the rotary table has to reach past both graphs
++        rope_need = control_args.max_context_len - (control_args.prefill_ar_len or 0) + int(decode_ctx)
++        if int(os.environ.get("QNN_ROPE_LEN", "0")) < rope_need:
++            raise ValueError(f"DECODE_CONTEXT_LEN={decode_ctx} needs QNN_ROPE_LEN >= {rope_need}")
++        if mode == Mode.DECODE:
++            model_args.max_context_len = int(decode_ctx)
++    # DRAFT_CONTEXT_LEN=<n>: a DFlash draft's exported graphs address an n-wide context while calibration keeps
++    # --max_context_len. A pruned draft cache keeps prompt rows at their own positions, which calibration has to cover.
++    draft_ctx = os.environ.get("DRAFT_CONTEXT_LEN")
++    if draft_ctx and getattr(config, "n_inject", None):
++        if int(os.environ.get("QNN_ROPE_LEN", "0")) < control_args.max_context_len:
++            raise ValueError(f"DRAFT_CONTEXT_LEN={draft_ctx} needs QNN_ROPE_LEN >= --max_context_len")
++        if mode != Mode.CALIBRATE:
++            model_args.max_context_len = int(draft_ctx)
+     model_args.use_kv_cache = (
+         control_args.max_context_len != ar_len or mode == Mode.CALIBRATE
+     )
+     model_args.enable_r3 = config.r3
+     model_args.ar_len = ar_len
+     model_args.kv_io_bit_width = quant_recipe.get_kv_io_bit_width()
++    # QTRUST_Q_OUT=1: the prompt graph also outputs every layer's attention queries (Q-Trust scores them)
++    if mode == Mode.PREFILL and os.environ.get("QTRUST_Q_OUT") == "1":
++        model_args.qtrust_q_out = True
+ 
+     if config.masked_softmax:
+         if is_qnn_sdk_version_less_than("2.35"):
+diff --git a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+index 2481b8d5cf..9e52d85f2d 100644
+--- a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
++++ b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+@@ -1139,9 +1139,31 @@ class HybridTextDecoder(Component):
+             )
+ 
+         def activation_override(quantized_node, unquantized_node):
+-            for quantized_user, unquantized_user in zip(
+-                list(quantized_node.users), list(unquantized_node.users)
+-            ):
++            import os  # local: the Qwen3-VL extension patch edits this file's import block
++
++            pairs = zip(list(quantized_node.users), list(unquantized_node.users))
++            if os.environ.get("QTRUST_Q_OUT") == "1":
++                # A query output adds a dequantize -> output branch the calibration graph does not have, so users
++                # are paired within "leads to an output" and "does not"; the extra dequantize reads the same
++                # quantize and takes its encoding.
++                def to_output(node):
++                    return node.op == "output" or (
++                        node.target in qdq_target
++                        and node.users
++                        and all(u.op == "output" for u in node.users)
++                    )
++
++                def split(node):
++                    users = list(node.users)
++                    return [u for u in users if not to_output(u)], [u for u in users if to_output(u)]
++
++                (q_in, q_out), (u_in, u_out) = split(quantized_node), split(unquantized_node)
++                pairs = list(zip(q_in, u_in)) + list(zip(q_out, u_out))
++                if unquantized_node.target in ptq_target:
++                    for extra in u_out[len(q_out):]:
++                        if extra.target in ptq_target:
++                            extra.args = (extra.args[0], *unquantized_node.args[1:])
++            for quantized_user, unquantized_user in pairs:
+                 if "output" == quantized_user.name:
+                     continue
+                 assert quantized_user.target == unquantized_user.target, (

@@ -166,6 +166,7 @@ on this device; AL does not move, and rank order is stable in both.
 | [docs/quantization.md](docs/quantization.md) | why these recipes; every draft setting tried |
 | [docs/peak-memory.md](docs/peak-memory.md) | why an 8B export needs 127 GiB and how it got there from 154 |
 | [docs/qwen3-vl-dflash.md](docs/qwen3-vl-dflash.md) | Qwen3-VL-4B target export: extension patch, image calibration, MRoPE/DeepStack inputs |
+| [docs/qtrust.md](docs/qtrust.md) | Q-Trust exports: optional patch for the target's query outputs and short verify graph, and short-context drafts |
 | [recipes/vlm-register-mobile-20261019/](recipes/vlm-register-mobile-20261019/README.md) | launchers and logs of every S26 register-study export (2026-10-19 .. 10-23) |
 | [recipes/regspec-s26-20261109/](recipes/regspec-s26-20261109/README.md) | the 1,000-step seed-43 RegSpec drafters and their a40/a56 deep targets for the S26 (2026-11-09 .. 11-10), and why calibration threads must match |
 
